@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="id" data-theme="sepia">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Contoh Reader 1 Bab — HTML Book Reader (Native macOS TTS)</title>
+<style>
+  :root {
+    --bg: #f6f1e7;
+    --bg-elev: #efe7d8;
+    --bg-card: #fcf9f2;
+    --bg-hover: #e8decb;
+    --border: #d7cab4;
+    --border-soft: #e6dcc9;
+    --text: #272019;
+    --text-muted: #625444;
+    --text-dim: #887864;
+    --accent: #b45309;
+    --accent-soft: rgba(180, 83, 9, 0.12);
+    --shadow: 0 8px 28px rgba(39, 32, 25, 0.08);
+    --font-size: 18px;
+    --sidebar-w: 280px;
+  }
+  [data-theme="light"] {
+    --bg: #f7f9fc;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-hover: #eef2f7;
+    --border: #d9e2ec;
+    --border-soft: #e8eef5;
+    --text: #16202e;
+    --text-muted: #4b5d73;
+    --text-dim: #73849a;
+    --accent: #0369a1;
+    --accent-soft: rgba(3, 105, 161, 0.1);
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+  }
+  [data-theme="dark"] {
+    --bg: #0c1017;
+    --bg-elev: #131924;
+    --bg-card: #171f2e;
+    --bg-hover: #1f2a3e;
+    --border: #263246;
+    --border-soft: #1d2738;
+    --text: #e6ecf5;
+    --text-muted: #9aaac2;
+    --text-dim: #6f819c;
+    --accent: #f59e0b;
+    --accent-soft: rgba(245, 158, 11, 0.15);
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; }
+
+  .read-progress {
+    position: fixed;
+    top: 0; left: 0;
+    height: 3px;
+    width: 0%;
+    background: var(--accent);
+    z-index: 100;
+    transition: width 0.08s linear;
+  }
+
+  .app { display: flex; min-height: 100vh; }
+
+  .sidebar {
+    width: var(--sidebar-w);
+    flex-shrink: 0;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    padding: 20px 16px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .sb-brand {
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .sb-brand h1 { font-size: 16px; margin: 0 0 4px; }
+  .sb-brand p { font-size: 12px; color: var(--text-muted); margin: 0; }
+  .toc-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+  .toc-list a {
+    display: block;
+    text-decoration: none;
+    font-size: 13.5px;
+    color: var(--text-muted);
+    padding: 6px 10px;
+    border-radius: 8px;
+  }
+  .toc-list a:hover, .toc-list a.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .crumb { font-size: 13px; color: var(--text-muted); }
+  .crumb strong { color: var(--text); }
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .ctrl-btn {
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ctrl-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .reader {
+    width: 100%;
+    max-width: 780px;
+    margin: 0 auto;
+    padding: 36px 36px 110px;
+    font-size: var(--font-size);
+  }
+  .chapter-header {
+    padding-bottom: 18px;
+    margin-bottom: 24px;
+    border-bottom: 1px solid var(--border);
+  }
+  .ch-kicker {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  .ch-title {
+    font-size: 2em;
+    line-height: 1.2;
+    margin: 6px 0 10px;
+  }
+  .ch-lead {
+    font-size: 1.05em;
+    color: var(--text-muted);
+    margin: 0;
+  }
+  .prose h3 {
+    font-size: 1.25em;
+    margin: 1.8em 0 0.6em;
+    color: var(--text);
+  }
+  .prose p { margin: 0 0 1.1em; }
+  .prose blockquote {
+    margin: 1.2em 0;
+    padding: 12px 18px;
+    border-left: 3px solid var(--accent);
+    background: var(--bg-elev);
+    border-radius: 0 8px 8px 0;
+    color: var(--text-muted);
+    font-style: italic;
+  }
+  a.fn-ref {
+    font-size: 0.72em;
+    vertical-align: super;
+    text-decoration: none;
+    color: var(--accent);
+    font-weight: 700;
+    padding: 0 2px;
+  }
+  .footnotes {
+    margin-top: 40px;
+    padding-top: 18px;
+    border-top: 1px solid var(--border);
+    font-size: 0.85em;
+    color: var(--text-muted);
+  }
+  .footnotes ol { padding-left: 20px; }
+
+  .to-top {
+    position: fixed;
+    right: 22px;
+    bottom: 22px;
+    width: 40px; height: 40px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+    font-size: 18px;
+    cursor: pointer;
+    box-shadow: var(--shadow);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s;
+    z-index: 50;
+  }
+  .to-top.show { opacity: 1; pointer-events: auto; }
+  .to-top:hover { transform: translateY(-2px); border-color: var(--accent); }
+
+  @media (max-width: 820px) {
+    .sidebar { display: none; }
+    .reader { padding: 24px 20px 110px; }
+  }
+  @media print {
+    .sidebar, .topbar, .to-top, .read-progress { display: none !important; }
+    body { background: #fff; color: #000; }
+    .reader { max-width: 100%; padding: 0; }
+  }
+</style>
+</head>
+<body id="top">
+<div class="read-progress" id="readProgress"></div>
+
+<div class="app">
+  <aside class="sidebar" aria-label="Daftar Isi">
+    <div class="sb-brand">
+      <h1>Contoh Buku HTML</h1>
+      <p>Template 1 Bab · Native macOS TTS</p>
+    </div>
+    <ul class="toc-list">
+      <li><a class="active" href="#bab-1">Bab 1 · Cahaya di Atas Sungai</a></li>
+      <li><a href="#bab-1-sub-1">Catatan tentang Kota Pertama</a></li>
+      <li><a href="#bab-1-sub-2">Mengapa Teks Panjang Perlu Penanda</a></li>
+      <li><a href="#bab-1-catatan">Catatan Kaki</a></li>
+    </ul>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="crumb"><strong>Contoh Reader</strong> · Bab 1</div>
+      <div class="controls">
+        <button class="ctrl-btn" data-set-theme="sepia" type="button">Sepia</button>
+        <button class="ctrl-btn" data-set-theme="light" type="button">Light</button>
+        <button class="ctrl-btn" data-set-theme="dark" type="button">Dark</button>
+        <button class="ctrl-btn" id="fontDec" type="button">A−</button>
+        <button class="ctrl-btn" id="fontInc" type="button">A+</button>
+      </div>
+    </header>
+
+    <main class="reader">
+      <article class="chapter" id="bab-1" data-chapter="1">
+        <header class="chapter-header">
+          <div class="ch-kicker">Bab 1</div>
+          <h2 class="ch-title">Cahaya di Atas Sungai</h2>
+          <p class="ch-lead">Ini adalah bab contoh orisinal untuk menguji fitur pembaca suara bawaan macOS, running highlight kata per kata, dan pelacak progres baca.</p>
+        </header>
+
+        <section class="prose" id="bab-1-sub-1">
+          <h3>Catatan tentang Kota Pertama</h3>
+          <p>Setiap kali pagi turun di tepi lembah sungai, para penjelajah lama mencatat bagaimana air membentuk ritme kehidupan warga.<a class="fn-ref" id="fnref-1-1" href="#fn-1-1">1</a> Tanpa peta yang rumit, mereka mengandalkan tanda-tanda sederhana—bentuk bukit, arah angin, dan warna tanah basah—untuk mengingat di mana perhentian terakhir berada.</p>
+
+          <p>Prinsip yang sama berlaku saat kita membaca buku digital berbentuk halaman panjang. Ketika layar digulir jauh ke bawah, satu gangguan kecil saja sudah cukup membuat mata kehilangan baris terakhir. Dengan menandai paragraf secara otomatis, pembaca dapat berhenti kapan saja dan kembali tepat ke kalimat yang sama tanpa harus mencari ulang dari atas.</p>
+
+          <blockquote>&ldquo;Alat baca yang baik tidak meminta perhatian lebih dari teksnya; ia cukup menjaga tempat kita berdiri di tengah cerita.&rdquo;<a class="fn-ref" id="fnref-1-2" href="#fn-1-2">2</a></blockquote>
+        </section>
+
+        <section class="prose" id="bab-1-sub-2">
+          <h3>Mengapa Teks Panjang Perlu Penanda</h3>
+          <p>Tekan tombol <strong>🔊</strong> di pojok kanan bawah atau pintasan <strong>Option + Space</strong> untuk membuka pemutar TTS bawaan. Pada macOS, skrip ini otomatis memprioritaskan suara <strong>Damayanti (Enhanced)</strong> dengan kecepatan awal <strong>1.15x</strong>, tanpa membuat file MP3 sedikit pun.</p>
+
+          <p>Arahkan kursor ke paragraf mana pun untuk memunculkan tombol <strong>▶</strong> kecil di tepi kiri. Anda dapat mendengarkan satu paragraf saja atau membiarkan pemutar berjalan kontinu sampai akhir bab. Perhatikan bahwa angka catatan kaki seperti yang ada di akhir kalimat ini akan dilewati secara otomatis sehingga tidak mengganggu aliran suara.<a class="fn-ref" id="fnref-1-3" href="#fn-1-3">3</a></p>
+
+          <p>Ketika Anda mengganti tema antara <em>Sepia</em>, <em>Light</em>, dan <em>Dark</em>, warna sorotan kata aktif dan kalimat aktif ikut menyesuaikan secara otomatis. Cobalah berhenti di tengah paragraf, lalu muat ulang halaman ini—banner <strong>Lanjut Baca</strong> akan muncul di bagian bawah untuk membawa Anda kembali tepat ke titik terakhir.</p>
+        </section>
+
+        <section class="footnotes" id="bab-1-catatan">
+          <h3>Catatan Kaki</h3>
+          <ol>
+            <li id="fn-1-1">Teks ini ditulis khusus sebagai contoh bebas hak cipta untuk repositori template.</li>
+            <li id="fn-1-2">Kutipan fiktif guna menguji pembungkusan kata di dalam elemen <code>&lt;blockquote&gt;</code>.</li>
+            <li id="fn-1-3">Elemen <code>a.fn-ref</code> dan <code>sup</code> otomatis diabaikan oleh pembaca TTS.</li>
+          </ol>
+        </section>
+      </article>
+    </main>
+  </div>
+</div>
+
+<button class="to-top" id="toTop" title="Kembali ke atas" type="button">↑</button>
+
+<script>
+  const THEME_KEY = "sdk_reader_theme_v1";
+  const FONT_KEY = "sdk_reader_font_v1";
+
+  function applyTheme(t) {
+    document.documentElement.setAttribute("data-theme", t);
+    localStorage.setItem(THEME_KEY, t);
+    document.querySelectorAll("[data-set-theme]").forEach(b => {
+      b.classList.toggle("active", b.dataset.setTheme === t);
+    });
+  }
+  applyTheme(localStorage.getItem(THEME_KEY) || "sepia");
+  document.querySelectorAll("[data-set-theme]").forEach(b => {
+    b.addEventListener("click", () => applyTheme(b.dataset.setTheme));
+  });
+
+  let fontSize = parseInt(localStorage.getItem(FONT_KEY) || "18", 10);
+  function applyFont(sz) {
+    fontSize = Math.max(14, Math.min(24, sz));
+    document.documentElement.style.setProperty("--font-size", fontSize + "px");
+    localStorage.setItem(FONT_KEY, String(fontSize));
+  }
+  applyFont(fontSize);
+  document.getElementById("fontDec").addEventListener("click", () => applyFont(fontSize - 1));
+  document.getElementById("fontInc").addEventListener("click", () => applyFont(fontSize + 1));
+
+  const prog = document.getElementById("readProgress");
+  const toTop = document.getElementById("toTop");
+  window.addEventListener("scroll", () => {
+    const doc = document.documentElement;
+    const max = doc.scrollHeight - doc.clientHeight;
+    const pct = max > 0 ? (doc.scrollTop / max) * 100 : 0;
+    prog.style.width = pct.toFixed(1) + "%";
+    toTop.classList.toggle("show", doc.scrollTop > 200);
+  }, { passive: true });
+  toTop.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+</script>
+<script src="reader_tracker.js" defer></script>
+</body>
+</html>
