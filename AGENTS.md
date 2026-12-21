@@ -61,6 +61,9 @@ Define them on `:root` (default sepia) and override under `[data-theme="light"]`
 5. **Default speed & voice priority**:
    - Default `rate = 1.15`.
    - Voice priority: saved `voiceName` → `Damayanti (Enhanced)` → `Damayanti` → any `id` voice → system default.
+6. **Single-key TTS hotkeys & shared `RATE_PRESETS`**:
+   - Presets `[0.8, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75]` live in one shared constant `RATE_PRESETS` used by both the `rateSelect` dropdown and the speed hotkeys (`changeRateStep`).
+   - Modifier-free hotkeys (`A` = prev paragraph, `S` = play/pause, `D` = stop, `F` = next paragraph, `+`/`=`/`NumpadAdd` = faster, `-`/`_`/`NumpadSubtract` = slower) must ignore events when `Meta`, `Ctrl`, or `Alt` is held, or when focus/`e.target` is inside `<input>`, `<textarea>`, `<select>`, or `contenteditable`. `A`/`S`/`F` open the player if closed and skip `e.repeat`; speed changes save to `localStorage`, update `rateSelect`, show a toast, and restart from `(currentBlockIdx, currentChunkIdx)` when currently playing.
 
 ## 5. Verification
 

@@ -30,6 +30,13 @@ Zero-dependency, **0 MB audio** drop-in script (`reader_tracker.js`) for long-sc
 
 ## Shortcuts & Controls
 
+- **`A`** — Step back 1 paragraph (opens Mini TTS Player if closed).
+- **`S`** — Start / Pause TTS (opens Mini TTS Player if closed).
+- **`D`** — Stop TTS.
+- **`F`** — Step forward 1 paragraph (opens Mini TTS Player if closed).
+- **`+` / `=`** (or **`Numpad +`**) — Increase speed to the next preset (`0.8x` → `1.75x`).
+- **`-` / `_`** (or **`Numpad -`**) — Decrease speed to the previous preset (`0.8x` → `1.75x`).
+- *Single-key TTS hotkeys are automatically disabled while focused in `<input>`, `<textarea>`, `<select>`, or `contenteditable` elements, and whenever `⌘` (`Meta`), `Ctrl`, or `Option` (`Alt`) is held.*
 - **`Option + Space`** — Open Mini TTS Player & toggle Play / Pause.
 - **`Option + B`** (or **`📌`**) — Pin current reading position manually.
 - **`Option + Escape`** — Tracked as fallback when browser forwards it; selecting text (≥ 8 chars) also auto-records your TTS position.

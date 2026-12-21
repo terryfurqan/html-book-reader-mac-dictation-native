@@ -75,6 +75,8 @@
     }
   }
 
+  const RATE_PRESETS = [0.8, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75];
+
   function saveTtsPrefs() {
     try {
       window.localStorage.setItem(TTS_PREFS_KEY, JSON.stringify(ttsPrefs));
@@ -1127,7 +1129,9 @@
     if (playPauseBtn) {
       playPauseBtn.textContent = ttsState === "playing" ? "⏸" : "▶";
       playPauseBtn.title =
-        ttsState === "playing" ? "Jeda (Option+Space)" : "Putar (Option+Space)";
+        ttsState === "playing"
+          ? "Jeda (S / Option+Space)"
+          : "Putar (S / Option+Space)";
       playPauseBtn.setAttribute(
         "aria-label",
         ttsState === "playing" ? "Jeda TTS" : "Putar TTS"
@@ -1426,6 +1430,36 @@
     startFromBlock(targetIdx, 0);
   }
 
+  function changeRateStep(dir) {
+    const cur = Number(ttsPrefs.rate) || 1.0;
+    let idx = RATE_PRESETS.findIndex((r) => Math.abs(r - cur) < 0.001);
+    if (idx === -1) {
+      idx =
+        dir > 0
+          ? RATE_PRESETS.findIndex((r) => r > cur)
+          : RATE_PRESETS.map((r) => r < cur).lastIndexOf(true);
+      if (idx === -1) idx = dir > 0 ? RATE_PRESETS.length - 1 : 0;
+    } else {
+      idx = Math.max(0, Math.min(RATE_PRESETS.length - 1, idx + dir));
+    }
+    const next = RATE_PRESETS[idx];
+    if (Math.abs(next - cur) < 0.001) {
+      showToast(
+        dir > 0
+          ? "⚡ Kecepatan maksimum " + next.toFixed(2) + "x"
+          : "⚡ Kecepatan minimum " + next.toFixed(2) + "x"
+      );
+      return;
+    }
+    ttsPrefs.rate = next;
+    saveTtsPrefs();
+    updatePlayerUI();
+    showToast("⚡ Kecepatan " + next.toFixed(2) + "x");
+    if (ttsState === "playing" && currentBlockIdx >= 0) {
+      startFromBlock(currentBlockIdx, currentChunkIdx);
+    }
+  }
+
   // --- Player UI ---
   function isPlayerOpen() {
     return !!(playerEl && playerEl.classList.contains("show"));
@@ -1471,7 +1505,7 @@
     prevBtn.type = "button";
     prevBtn.className = "rt-ctrl-btn";
     prevBtn.textContent = "⏮";
-    prevBtn.title = "Paragraf sebelumnya";
+    prevBtn.title = "Paragraf sebelumnya (A)";
     prevBtn.setAttribute("aria-label", "Paragraf sebelumnya");
     prevBtn.addEventListener("click", () => stepParagraph(-1));
 
@@ -1485,7 +1519,7 @@
     stopBtn.type = "button";
     stopBtn.className = "rt-ctrl-btn";
     stopBtn.textContent = "⏹";
-    stopBtn.title = "Hentikan TTS";
+    stopBtn.title = "Hentikan TTS (D)";
     stopBtn.setAttribute("aria-label", "Hentikan TTS");
     stopBtn.addEventListener("click", () => stopTts());
 
@@ -1493,7 +1527,7 @@
     nextBtn.type = "button";
     nextBtn.className = "rt-ctrl-btn";
     nextBtn.textContent = "⏭";
-    nextBtn.title = "Paragraf berikutnya";
+    nextBtn.title = "Paragraf berikutnya (F)";
     nextBtn.setAttribute("aria-label", "Paragraf berikutnya");
     nextBtn.addEventListener("click", () => stepParagraph(1));
 
@@ -1513,7 +1547,7 @@
     rateSelect.className = "rt-select";
     rateSelect.title = "Kecepatan baca TTS";
     rateSelect.setAttribute("aria-label", "Kecepatan baca TTS");
-    [0.8, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75].forEach((r) => {
+    RATE_PRESETS.forEach((r) => {
       const opt = document.createElement("option");
       opt.value = String(r);
       opt.textContent = r.toFixed(r % 1 === 0 ? 1 : r === 1.15 || r === 1.75 ? 2 : 1) + "x";
@@ -1823,20 +1857,69 @@
   }
 
   function handleKeyDown(e) {
-    if (!e.altKey) return;
-    if (e.key === "Escape" || e.code === "Escape") {
-      const block = findBlockFromSelection() || findViewportBlock();
-      recordPin(block, "shortcut", true, false);
-    } else if (e.code === "KeyB" || (e.key && e.key.toLowerCase() === "b")) {
-      e.preventDefault();
-      const block = findBlockFromSelection() || findViewportBlock();
-      recordPin(block, "manual", true, false);
-    } else if (e.code === "Space" && hasSpeech) {
-      e.preventDefault();
-      if (!isPlayerOpen()) {
-        showPlayer();
+    if (e.altKey) {
+      if (e.key === "Escape" || e.code === "Escape") {
+        const block = findBlockFromSelection() || findViewportBlock();
+        recordPin(block, "shortcut", true, false);
+      } else if (e.code === "KeyB" || (e.key && e.key.toLowerCase() === "b")) {
+        e.preventDefault();
+        const block = findBlockFromSelection() || findViewportBlock();
+        recordPin(block, "manual", true, false);
+      } else if (e.code === "Space" && hasSpeech) {
+        e.preventDefault();
+        if (!isPlayerOpen()) {
+          showPlayer();
+        }
+        togglePlayPause();
       }
+      return;
+    }
+
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const t = e.target;
+    if (
+      t &&
+      (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))
+    ) {
+      return;
+    }
+    const ae = document.activeElement;
+    if (
+      ae &&
+      (ae.isContentEditable ||
+        /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || ""))
+    ) {
+      return;
+    }
+    if (!hasSpeech) return;
+
+    const code = e.code;
+    const key = e.key;
+    if (code === "KeyA") {
+      if (e.repeat) return;
+      e.preventDefault();
+      if (!isPlayerOpen()) showPlayer();
+      stepParagraph(-1);
+    } else if (code === "KeyS") {
+      if (e.repeat) return;
+      e.preventDefault();
+      if (!isPlayerOpen()) showPlayer();
       togglePlayPause();
+    } else if (code === "KeyD") {
+      if (e.repeat) return;
+      e.preventDefault();
+      stopTts();
+    } else if (code === "KeyF") {
+      if (e.repeat) return;
+      e.preventDefault();
+      if (!isPlayerOpen()) showPlayer();
+      stepParagraph(1);
+    } else if (key === "+" || key === "=" || code === "NumpadAdd") {
+      e.preventDefault();
+      changeRateStep(1);
+    } else if (key === "-" || key === "_" || code === "NumpadSubtract") {
+      e.preventDefault();
+      changeRateStep(-1);
     }
   }
 
