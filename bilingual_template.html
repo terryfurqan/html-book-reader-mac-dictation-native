@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="id" data-theme="sepia" data-view="compare">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Bilingual 1:1 HTML Book Reader Template (ID | EN)</title>
+<style>
+  :root {
+    --bg: #f6f1e7;
+    --bg-elev: #efe7d8;
+    --bg-card: #fcf9f2;
+    --bg-hover: #e8decb;
+    --border: #d7cab4;
+    --border-soft: #e6dcc9;
+    --text: #272019;
+    --text-muted: #625444;
+    --text-dim: #887864;
+    --accent: #b45309;
+    --accent-soft: rgba(180, 83, 9, 0.12);
+    --accent-en: #0f766e;
+    --accent-en-soft: rgba(15, 118, 110, 0.12);
+    --shadow: 0 8px 28px rgba(39, 32, 25, 0.08);
+    --font-size: 17px;
+  }
+  [data-theme="light"] {
+    --bg: #f7f9fc;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-hover: #eef2f7;
+    --border: #d9e2ec;
+    --border-soft: #e8eef5;
+    --text: #16202e;
+    --text-muted: #4b5d73;
+    --text-dim: #73849a;
+    --accent: #0369a1;
+    --accent-soft: rgba(3, 105, 161, 0.1);
+    --accent-en: #6d28d9;
+    --accent-en-soft: rgba(109, 40, 217, 0.1);
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+  }
+  [data-theme="dark"] {
+    --bg: #0c1017;
+    --bg-elev: #131924;
+    --bg-card: #171f2e;
+    --bg-hover: #1f2a3e;
+    --border: #263246;
+    --border-soft: #1d2738;
+    --text: #e6ecf5;
+    --text-muted: #9aaac2;
+    --text-dim: #6f819c;
+    --accent: #f59e0b;
+    --accent-soft: rgba(245, 158, 11, 0.15);
+    --accent-en: #2dd4bf;
+    --accent-en-soft: rgba(45, 212, 191, 0.15);
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+    line-height: 1.72;
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  .view-switch {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .view-btn, .ctrl-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 650;
+    cursor: pointer;
+  }
+  .view-btn.active {
+    background: var(--bg-card);
+    color: var(--accent);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+  }
+  .view-btn[data-view-set="en"].active { color: var(--accent-en); }
+  .ctrl-btn {
+    border-color: var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+  }
+  .ctrl-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .reader {
+    width: 100%;
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 28px 36px 140px;
+    font-size: var(--font-size);
+  }
+  html[data-view="id"] .reader,
+  html[data-view="en"] .reader { max-width: 780px; }
+  .bi-col-labels, .bi-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 32px;
+  }
+  .bi-col-labels {
+    margin-bottom: 12px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  .bi-col-tag {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 4px 10px;
+    border-radius: 7px;
+    width: fit-content;
+  }
+  .tag-id { background: var(--accent-soft); color: var(--accent); }
+  .tag-en { background: var(--accent-en-soft); color: var(--accent-en); }
+  .bi-row {
+    align-items: start;
+    padding: 8px 12px;
+    margin: 0 -12px 6px;
+    border-radius: 10px;
+  }
+  .bi-col { min-width: 0; position: relative; }
+  html[data-view="compare"] .bi-col.bi-en {
+    padding-left: 22px;
+    border-left: 1px dashed var(--border);
+  }
+  html[data-view="id"] .bi-col-labels,
+  html[data-view="en"] .bi-col-labels,
+  html[data-view="id"] .bi-col.bi-en,
+  html[data-view="en"] .bi-col.bi-id { display: none; }
+  html[data-view="id"] .bi-row,
+  html[data-view="en"] .bi-row {
+    grid-template-columns: 1fr;
+    gap: 0;
+    padding: 0;
+    margin: 0;
+  }
+  .ch-kicker {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  .bi-en .ch-kicker { color: var(--accent-en); }
+  .ch-title { font-size: 1.75em; margin: 6px 0 10px; }
+  .bi-row.bi-speaking-row { background: rgba(180, 83, 9, 0.05); }
+  .bi-row.bi-speaking-row-en { background: rgba(15, 118, 110, 0.055); }
+  @media (max-width: 780px) {
+    html[data-view="compare"] .bi-row {
+      grid-template-columns: 1fr;
+      gap: 10px;
+      border: 1px solid var(--border-soft);
+      padding: 12px;
+      margin: 0 0 12px;
+    }
+    html[data-view="compare"] .bi-col.bi-en {
+      padding-left: 0;
+      padding-top: 10px;
+      border-left: none;
+      border-top: 1px dashed var(--border);
+    }
+    .bi-col-labels { display: none; }
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div><strong>Bilingual 1:1 Template</strong></div>
+    <div class="view-switch" role="group" aria-label="Mode tampilan bahasa">
+      <button class="view-btn" type="button" data-view-set="id">🇮🇩 Indonesia</button>
+      <button class="view-btn active" type="button" data-view-set="compare">⚖️ Bandingkan (ID | EN)</button>
+      <button class="view-btn" type="button" data-view-set="en">🇬🇧 English</button>
+    </div>
+    <div>
+      <button class="ctrl-btn active" type="button" data-theme-set="sepia">Sepia</button>
+      <button class="ctrl-btn" type="button" data-theme-set="light">Terang</button>
+      <button class="ctrl-btn" type="button" data-theme-set="dark">Gelap</button>
+    </div>
+  </header>
+
+  <main class="reader">
+    <article class="chapter" id="bab-1" data-chapter="1">
+      <header class="ch-header">
+        <div class="bi-col-labels" aria-hidden="true">
+          <span class="bi-col-tag tag-id">🇮🇩 Bahasa Indonesia</span>
+          <span class="bi-col-tag tag-en">🇬🇧 Original English</span>
+        </div>
+        <div class="bi-row bi-row-header" data-pair="1-0">
+          <div class="bi-col bi-id" lang="id">
+            <div class="ch-kicker">Bagian Satu · Bab 1</div>
+            <h2 class="ch-title">Contoh Bab Bilingual</h2>
+          </div>
+          <div class="bi-col bi-en" lang="en">
+            <div class="ch-kicker">Part One · Chapter 1</div>
+            <h2 class="ch-title">Sample Bilingual Chapter</h2>
+          </div>
+        </div>
+      </header>
+      <section class="prose">
+        <div class="bi-row" data-pair="1-1">
+          <div class="bi-col bi-id" lang="id">
+            <p>Ini adalah contoh paragraf Bahasa Indonesia yang disejajarkan satu banding satu dengan teks asli Bahasa Inggris di kolom kanan.</p>
+          </div>
+          <div class="bi-col bi-en" lang="en">
+            <p>This is a sample Indonesian paragraph aligned one-to-one with the original English text in the right column.</p>
+          </div>
+        </div>
+      </section>
+    </article>
+  </main>
+
+<script>
+(() => {
+  const root = document.documentElement;
+  document.querySelectorAll("[data-view-set]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const v = b.dataset.viewSet;
+      root.setAttribute("data-view", v);
+      document.querySelectorAll("[data-view-set]").forEach((x) =>
+        x.classList.toggle("active", x.dataset.viewSet === v)
+      );
+      window.dispatchEvent(new CustomEvent("bilingual:viewchange", { detail: { view: v } }));
+    })
+  );
+  document.querySelectorAll("[data-theme-set]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const t = b.dataset.themeSet;
+      root.setAttribute("data-theme", t);
+      document.querySelectorAll("[data-theme-set]").forEach((x) =>
+        x.classList.toggle("active", x.dataset.themeSet === t)
+      );
+    })
+  );
+})();
+</script>
+<script src="reader_tracker_bilingual.js" defer></script>
+</body>
+</html>

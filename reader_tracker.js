@@ -21,12 +21,28 @@
   const SCROLL_DEBOUNCE_MS = 500;
   const TOAST_DURATION_MS = 2400;
   const MAX_CHUNK_LEN = 220;
+  const DEFAULT_DAEMON_URL = "http://127.0.0.1:59125";
+  const DAEMON_VOICE_ID = "__rt_damayanti_local__";
+  const DAEMON_HEALTH_TIMEOUT_MS = 850;
+  const DAEMON_REPROBE_COOLDOWN_MS = 3000;
+  const DAEMON_PCM_FRAME_HEADER_BYTES = 12;
+  const DAEMON_HIGHLIGHT_LOOKAHEAD_SEC = 0.015;
 
   const hasSpeech =
     typeof window !== "undefined" &&
     "speechSynthesis" in window &&
     typeof window.SpeechSynthesisUtterance === "function";
   const synth = hasSpeech ? window.speechSynthesis : null;
+  const hasWebAudio =
+    typeof window !== "undefined" &&
+    (typeof window.AudioContext === "function" ||
+      typeof window.webkitAudioContext === "function");
+  const hasWebSocket =
+    typeof window !== "undefined" && typeof window.WebSocket === "function";
+  const hasFetch =
+    typeof window !== "undefined" && typeof window.fetch === "function";
+  const hasDaemonCapability = hasWebAudio && hasWebSocket && hasFetch;
+  const hasTts = hasSpeech || hasDaemonCapability;
 
   // --- Storage helpers ---
   function loadState() {
@@ -581,7 +597,7 @@
       el.dataset.rtIdx = String(idx);
       el.classList.add("rt-readable");
 
-      if (hasSpeech && !el.querySelector(".rt-para-play")) {
+      if (hasTts && !el.querySelector(".rt-para-play")) {
         const playBtn = document.createElement("button");
         playBtn.type = "button";
         playBtn.className = "rt-para-play";
@@ -796,8 +812,346 @@
     hideBanner();
   }
 
-  // --- TTS Engine (Web Speech API, prioritizing Damayanti Enhanced) ---
+  // --- TTS Engine (Native Web Speech API + Local Damayanti Streaming Daemon) ---
   let availableVoices = [];
+  let daemonVoice = null;
+  let daemonProbeInFlight = null;
+  let lastDaemonProbeAt = 0;
+  let daemonWs = null;
+  let daemonWsReadyPromise = null;
+  let daemonAudioCtx = null;
+  let daemonReqSeq = 1;
+  let activeDaemonReqId = 0;
+  let daemonScheduledSources = [];
+  let daemonHighlightRaf = null;
+  let daemonHighlightTimer = null;
+  let daemonEndTimer = null;
+  let activeDaemonRun = null;
+
+  function getDaemonBaseUrl() {
+    const raw =
+      typeof window !== "undefined" &&
+      typeof window.RT_DAMAYANTI_DAEMON_URL === "string" &&
+      window.RT_DAMAYANTI_DAEMON_URL.trim()
+        ? window.RT_DAMAYANTI_DAEMON_URL.trim()
+        : DEFAULT_DAEMON_URL;
+    return raw.replace(/\/+$/, "");
+  }
+
+  function buildDaemonWsUrl(wsPath) {
+    const base = getDaemonBaseUrl();
+    const path = wsPath && wsPath.startsWith("/") ? wsPath : "/" + (wsPath || "ws");
+    const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+    return wsBase + path;
+  }
+
+  function bytesToSeconds(byteOffset, sampleRate) {
+    const bps = (Number(sampleRate) || 22050) * 2;
+    return Math.max(0, Number(byteOffset) || 0) / bps;
+  }
+
+  function parsePcmFrame(arrayBuffer) {
+    if (!arrayBuffer || arrayBuffer.byteLength < DAEMON_PCM_FRAME_HEADER_BYTES) {
+      return null;
+    }
+    const view = new DataView(arrayBuffer);
+    const reqId = view.getUint32(0, true);
+    const chunkByteStart = view.getUint32(4, true);
+    const pcmLen = view.getUint32(8, true);
+    const availableBytes = arrayBuffer.byteLength - DAEMON_PCM_FRAME_HEADER_BYTES;
+    const safeLen = Math.min(pcmLen, availableBytes);
+    const sampleCount = Math.floor(safeLen / 2);
+    const pcmStart = DAEMON_PCM_FRAME_HEADER_BYTES;
+    let samples;
+    if (pcmStart % 2 === 0 && sampleCount * 2 <= availableBytes) {
+      samples = new Int16Array(arrayBuffer, pcmStart, sampleCount);
+    } else {
+      samples = new Int16Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) {
+        samples[i] = view.getInt16(pcmStart + i * 2, true);
+      }
+    }
+    return { reqId, chunkByteStart, pcmLen: safeLen, samples };
+  }
+
+  function findWordIndexForCharOffset(words, charIndex, charLength, chunkTextLen) {
+    if (!words || !words.length) return -1;
+    const start = typeof charIndex === "number" ? charIndex : -1;
+    if (start < 0 || (typeof chunkTextLen === "number" && start >= chunkTextLen)) {
+      return -1;
+    }
+    const spanLen = Math.max(1, typeof charLength === "number" && charLength > 0 ? charLength : 1);
+    const end = start + spanLen;
+
+    // 1. Prefer exact containment or overlap with [relStart, relEnd)
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      if (start < w.relEnd && end > w.relStart) {
+        return i;
+      }
+    }
+    // 2. Fallback to the nearest following word
+    for (let i = 0; i < words.length; i++) {
+      if (words[i].relStart >= start) {
+        return i;
+      }
+    }
+    return words.length - 1;
+  }
+
+  function resolveActiveWordFromTimeline(timeline, elapsedSec, lookaheadSec) {
+    if (!timeline || !timeline.length) return -1;
+    const threshold = (Number(elapsedSec) || 0) + (lookaheadSec !== undefined ? Number(lookaheadSec) : DAEMON_HIGHLIGHT_LOOKAHEAD_SEC);
+    let chosen = -1;
+    for (let i = 0; i < timeline.length; i++) {
+      if (timeline[i].timeSec <= threshold) {
+        chosen = timeline[i].wordIdx;
+      } else {
+        break;
+      }
+    }
+    return chosen;
+  }
+
+  function hasNativeDamayanti(voices) {
+    return (voices || []).some((v) => /damayanti/i.test((v && v.name) || ""));
+  }
+
+  function ensureAudioContext() {
+    if (!hasWebAudio) return null;
+    if (!daemonAudioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      daemonAudioCtx = new Ctx();
+    }
+    if (daemonAudioCtx && daemonAudioCtx.state === "suspended" && typeof daemonAudioCtx.resume === "function") {
+      try {
+        const res = daemonAudioCtx.resume();
+        if (res && typeof res.catch === "function") res.catch(() => {});
+      } catch (_) {}
+    }
+    return daemonAudioCtx;
+  }
+
+  function clearDaemonTimers() {
+    if (daemonHighlightRaf !== null) {
+      if (typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(daemonHighlightRaf);
+      }
+      daemonHighlightRaf = null;
+    }
+    if (daemonHighlightTimer !== null) {
+      clearInterval(daemonHighlightTimer);
+      daemonHighlightTimer = null;
+    }
+    if (daemonEndTimer !== null) {
+      clearTimeout(daemonEndTimer);
+      daemonEndTimer = null;
+    }
+  }
+
+  function cancelDaemonPlayback(sendStop) {
+    clearDaemonTimers();
+    if (daemonScheduledSources.length) {
+      for (let i = 0; i < daemonScheduledSources.length; i++) {
+        const src = daemonScheduledSources[i];
+        try {
+          src.onended = null;
+        } catch (_) {}
+        try {
+          src.stop();
+        } catch (_) {}
+        try {
+          src.disconnect();
+        } catch (_) {}
+      }
+      daemonScheduledSources = [];
+    }
+    const prevId = activeDaemonReqId;
+    activeDaemonReqId = 0;
+    activeDaemonRun = null;
+    if (sendStop && prevId && daemonWs && daemonWs.readyState === 1) {
+      try {
+        daemonWs.send(JSON.stringify({ type: "stop", id: prevId }));
+      } catch (_) {}
+    }
+  }
+
+  function handleDaemonWsMessage(ev) {
+    const run = activeDaemonRun;
+    if (!run) return;
+    if (typeof ev.data === "string") {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+      if (!msg || typeof msg !== "object") return;
+      if (typeof msg.id === "number" && msg.id !== run.reqId) return;
+      if (typeof run.onJson === "function") {
+        run.onJson(msg);
+      }
+    } else if (ev.data instanceof ArrayBuffer) {
+      const frame = parsePcmFrame(ev.data);
+      if (!frame || frame.reqId !== run.reqId) return;
+      if (typeof run.onPcm === "function") {
+        run.onPcm(frame);
+      }
+    }
+  }
+
+  function ensureDaemonWebSocket() {
+    if (!hasWebSocket) {
+      return Promise.reject(new Error("WebSocket tidak didukung browser ini"));
+    }
+    if (daemonWs && daemonWs.readyState === 1) {
+      return Promise.resolve(daemonWs);
+    }
+    if (daemonWsReadyPromise) {
+      return daemonWsReadyPromise;
+    }
+
+    const wsPath = daemonVoice && daemonVoice.wsPath ? daemonVoice.wsPath : "/ws";
+    const wsUrl = buildDaemonWsUrl(wsPath);
+
+    daemonWsReadyPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      let ws;
+      try {
+        ws = new window.WebSocket(wsUrl);
+      } catch (err) {
+        daemonWsReadyPromise = null;
+        reject(err);
+        return;
+      }
+      ws.binaryType = "arraybuffer";
+
+      const connectTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            ws.close();
+          } catch (_) {}
+          if (daemonWs === ws) daemonWs = null;
+          daemonWsReadyPromise = null;
+          reject(new Error("Timeout menghubungkan ke daemon Damayanti lokal"));
+        }
+      }, 2000);
+
+      ws.onopen = () => {
+        clearTimeout(connectTimer);
+        daemonWs = ws;
+        daemonWsReadyPromise = null;
+        if (!settled) {
+          settled = true;
+          resolve(ws);
+        }
+      };
+
+      ws.onmessage = handleDaemonWsMessage;
+
+      ws.onerror = () => {
+        clearTimeout(connectTimer);
+        if (daemonWs === ws) daemonWs = null;
+        daemonWsReadyPromise = null;
+        if (!settled) {
+          settled = true;
+          reject(new Error("Gagal membuka koneksi WebSocket ke daemon Damayanti"));
+        }
+      };
+
+      ws.onclose = () => {
+        clearTimeout(connectTimer);
+        if (daemonWs === ws) daemonWs = null;
+        daemonWsReadyPromise = null;
+        if (!settled) {
+          settled = true;
+          reject(new Error("Koneksi WebSocket ke daemon Damayanti terputus"));
+        } else if (activeDaemonRun && typeof activeDaemonRun.onClose === "function") {
+          activeDaemonRun.onClose();
+        }
+      };
+    });
+
+    return daemonWsReadyPromise;
+  }
+
+  function probeDaemonHealth(force) {
+    if (!hasDaemonCapability) return Promise.resolve(false);
+    const forceDaemon =
+      typeof window !== "undefined" && Boolean(window.RT_FORCE_DAMAYANTI_DAEMON);
+    // Guarantee zero-daemon behavior on macOS when native Damayanti exists
+    if (hasNativeDamayanti(availableVoices) && !forceDaemon) {
+      return Promise.resolve(false);
+    }
+    const now = Date.now();
+    if (!force && lastDaemonProbeAt > 0 && now - lastDaemonProbeAt < DAEMON_REPROBE_COOLDOWN_MS) {
+      return Promise.resolve(Boolean(daemonVoice));
+    }
+    if (daemonProbeInFlight) return daemonProbeInFlight;
+
+    lastDaemonProbeAt = now;
+    const url = getDaemonBaseUrl() + "/health";
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => {
+          try {
+            controller.abort();
+          } catch (_) {}
+        }, DAEMON_HEALTH_TIMEOUT_MS)
+      : null;
+
+    daemonProbeInFlight = window
+      .fetch(url, {
+        method: "GET",
+        cache: "no-store",
+        signal: controller ? controller.signal : undefined,
+      })
+      .then((res) => {
+        if (!res || !res.ok) throw new Error("health not ok");
+        return res.json();
+      })
+      .then((data) => {
+        if (!data || data.status !== "ok") throw new Error("invalid health payload");
+        daemonVoice = {
+          __rtDaemon: true,
+          name:
+            data.mode === "mock"
+              ? "Damayanti (Lokal · Mock)"
+              : "Damayanti (Lokal)",
+          voiceURI: DAEMON_VOICE_ID,
+          lang: data.lang || "id-ID",
+          sampleRate: Number(data.sampleRate) || 22050,
+          bytesPerSecond: Number(data.bytesPerSecond) || 44100,
+          wsPath: typeof data.wsPath === "string" ? data.wsPath : "/ws",
+          mode: data.mode || "vocalizer",
+        };
+        selectedVoice = pickPreferredVoice(availableVoices, daemonVoice);
+        populateVoiceSelect();
+        if (ttsState === "idle") {
+          updatePlayerUI();
+        }
+        return true;
+      })
+      .catch(() => {
+        if (daemonVoice && ttsState === "idle") {
+          daemonVoice = null;
+          selectedVoice = pickPreferredVoice(availableVoices, null);
+          populateVoiceSelect();
+          updatePlayerUI();
+        } else {
+          daemonVoice = null;
+        }
+        return false;
+      })
+      .finally(() => {
+        if (timer !== null) clearTimeout(timer);
+        daemonProbeInFlight = null;
+      });
+
+    return daemonProbeInFlight;
+  }
   let selectedVoice = null;
   let ttsState = "idle"; // "idle" | "playing" | "paused"
   let currentBlockIdx = -1;
@@ -1017,36 +1371,44 @@
     return lang.startsWith("id-") || lang.startsWith("id_") || lang === "id";
   }
 
-  function pickPreferredVoice(voices) {
-    if (!voices || !voices.length) return null;
+  function pickPreferredVoice(voices, localDaemonVoice) {
+    const list = Array.isArray(voices) ? voices : [];
+    const daemon =
+      localDaemonVoice !== undefined ? localDaemonVoice : daemonVoice;
 
     if (ttsPrefs.voiceName) {
-      const saved = voices.find((v) => v.name === ttsPrefs.voiceName);
+      if (
+        daemon &&
+        (ttsPrefs.voiceName === daemon.name ||
+          ttsPrefs.voiceName === DAEMON_VOICE_ID)
+      ) {
+        return daemon;
+      }
+      const saved = list.find((v) => v.name === ttsPrefs.voiceName);
       if (saved) return saved;
     }
 
-    const damayantiEnhanced = voices.find(
+    const damayantiEnhanced = list.find(
       (v) =>
         /damayanti/i.test(v.name) &&
         (/enhanced|premium/i.test(v.name) || /enhanced|premium/i.test(v.voiceURI || ""))
     );
     if (damayantiEnhanced) return damayantiEnhanced;
 
-    const damayanti = voices.find((v) => /damayanti/i.test(v.name));
+    const damayanti = list.find((v) => /damayanti/i.test(v.name));
     if (damayanti) return damayanti;
 
-    const anyId = voices.find((v) => isIndonesianVoice(v));
+    if (daemon) return daemon;
+
+    const anyId = list.find((v) => isIndonesianVoice(v));
     if (anyId) return anyId;
 
-    return voices[0];
+    return list.length ? list[0] : null;
   }
 
   function refreshVoices() {
-    if (!hasSpeech) return;
-    availableVoices = synth.getVoices() || [];
-    if (!availableVoices.length) return;
-
-    selectedVoice = pickPreferredVoice(availableVoices);
+    availableVoices = hasSpeech ? synth.getVoices() || [] : [];
+    selectedVoice = pickPreferredVoice(availableVoices, daemonVoice);
     populateVoiceSelect();
     if (ttsState === "idle") {
       updatePlayerUI();
@@ -1057,7 +1419,11 @@
     if (!voiceSelect) return;
     voiceSelect.innerHTML = "";
 
-    const idVoices = availableVoices.filter(isIndonesianVoice);
+    const idVoices = [];
+    if (daemonVoice) {
+      idVoices.push(daemonVoice);
+    }
+    availableVoices.filter(isIndonesianVoice).forEach((v) => idVoices.push(v));
     const otherVoices = availableVoices.filter((v) => !isIndonesianVoice(v));
 
     if (idVoices.length) {
@@ -1172,8 +1538,264 @@
     }
   }
 
+  function fallbackFromDaemonToBrowser(sessionId) {
+    cancelDaemonPlayback(false);
+    daemonVoice = null;
+    selectedVoice = pickPreferredVoice(availableVoices, null);
+    populateVoiceSelect();
+    if (hasSpeech && sessionId === playSessionId && ttsState === "playing") {
+      showToast("⚠️ Daemon Damayanti lokal tidak terhubung, beralih ke suara browser");
+      updatePlayerUI();
+      speakCurrentChunk(sessionId);
+    } else if (sessionId === playSessionId) {
+      pauseTts();
+      showToast("⚠️ Daemon Damayanti lokal tidak terhubung");
+    }
+  }
+
+  function speakChunkViaDaemon(sessionId, chunk) {
+    const words = chunk.words;
+    const totalWeight = chunk.totalWeight;
+    const chunkText = chunk.text;
+    const audioCtx = ensureAudioContext();
+    if (!audioCtx) {
+      fallbackFromDaemonToBrowser(sessionId);
+      return;
+    }
+
+    // Highlight active sentence/chunk spans
+    activeChunkSpans = [];
+    for (let i = 0; i < words.length; i++) {
+      words[i].span.classList.add("rt-w-chunk");
+      activeChunkSpans.push(words[i].span);
+    }
+
+    let activeWordIdx = -1;
+    function highlightWordIndex(idx) {
+      if (idx < 0 || idx >= words.length) return;
+      if (idx === activeWordIdx) return;
+      if (activeWordSpan) {
+        activeWordSpan.classList.remove("rt-w-active");
+      }
+      activeWordIdx = idx;
+      activeWordSpan = words[idx].span;
+      activeWordSpan.classList.add("rt-w-active");
+    }
+
+    if (words.length) {
+      highlightWordIndex(0);
+    }
+
+    const reqId = daemonReqSeq++;
+    const sampleRate =
+      selectedVoice && selectedVoice.sampleRate ? selectedVoice.sampleRate : 22050;
+    const run = {
+      reqId,
+      sessionId,
+      sampleRate,
+      wordTimeline: [],
+      startAudioTime: null,
+      nextPlayTime: 0,
+      driftSec: 0,
+      lastSource: null,
+      doneReceived: false,
+      advanced: false,
+      onJson: null,
+      onPcm: null,
+      onClose: null,
+    };
+    activeDaemonReqId = reqId;
+    activeDaemonRun = run;
+
+    function finishChunk() {
+      if (run.advanced) return;
+      run.advanced = true;
+      clearDaemonTimers();
+      if (activeDaemonReqId === reqId) {
+        activeDaemonReqId = 0;
+        activeDaemonRun = null;
+      }
+      if (sessionId !== playSessionId || ttsState !== "playing") return;
+      currentChunkIdx++;
+      speakCurrentChunk(sessionId);
+    }
+
+    function syncHighlightTick() {
+      if (sessionId !== playSessionId || ttsState !== "playing" || activeDaemonReqId !== reqId) {
+        clearDaemonTimers();
+        return;
+      }
+      if (run.startAudioTime !== null && words.length) {
+        const elapsedSec = audioCtx.currentTime - run.startAudioTime - run.driftSec;
+        if (elapsedSec >= 0) {
+          if (run.wordTimeline.length > 0) {
+            const idx = resolveActiveWordFromTimeline(
+              run.wordTimeline,
+              elapsedSec,
+              DAEMON_HIGHLIGHT_LOOKAHEAD_SEC
+            );
+            if (idx >= 0) highlightWordIndex(idx);
+          } else if (elapsedSec > 0.25 && totalWeight > 0) {
+            // Fallback weighted pacing when a chunk has no word markers (e.g., pure symbols)
+            const msPerWeight = msPerWeightBase / (ttsPrefs.rate || 1.15);
+            const elapsedWeight = (elapsedSec * 1000) / msPerWeight;
+            let nextIdx = words.length - 1;
+            for (let i = 0; i < words.length; i++) {
+              if (elapsedWeight < words[i].cumEnd) {
+                nextIdx = i;
+                break;
+              }
+            }
+            highlightWordIndex(nextIdx);
+          }
+        }
+      }
+    }
+
+    function startHighlightSyncLoop() {
+      clearDaemonTimers();
+      daemonHighlightTimer = setInterval(syncHighlightTick, 30);
+      if (typeof window.requestAnimationFrame === "function") {
+        const rafStep = () => {
+          if (sessionId !== playSessionId || ttsState !== "playing" || activeDaemonReqId !== reqId) {
+            daemonHighlightRaf = null;
+            return;
+          }
+          syncHighlightTick();
+          daemonHighlightRaf = window.requestAnimationFrame(rafStep);
+        };
+        daemonHighlightRaf = window.requestAnimationFrame(rafStep);
+      }
+    }
+
+    function scheduleEndAfterAudio() {
+      if (run.advanced || sessionId !== playSessionId || ttsState !== "playing") return;
+      const remainingMs =
+        run.startAudioTime !== null
+          ? Math.max(0, (run.nextPlayTime - audioCtx.currentTime) * 1000)
+          : 0;
+      if (run.lastSource) {
+        run.lastSource.onended = () => {
+          if (daemonEndTimer !== null) {
+            clearTimeout(daemonEndTimer);
+            daemonEndTimer = null;
+          }
+          finishChunk();
+        };
+      }
+      daemonEndTimer = setTimeout(() => {
+        daemonEndTimer = null;
+        finishChunk();
+      }, Math.ceil(remainingMs) + 30);
+    }
+
+    run.onJson = (msg) => {
+      if (sessionId !== playSessionId || ttsState !== "playing" || activeDaemonReqId !== reqId) {
+        return;
+      }
+      if (msg.type === "start") {
+        if (typeof msg.sampleRate === "number" && msg.sampleRate > 0) {
+          run.sampleRate = msg.sampleRate;
+        }
+      } else if (msg.type === "markers" && Array.isArray(msg.markers)) {
+        for (let i = 0; i < msg.markers.length; i++) {
+          const m = msg.markers[i];
+          if (!m || m.type !== "word") continue;
+          const wordIdx = findWordIndexForCharOffset(
+            words,
+            m.charIndex,
+            m.charLength,
+            chunkText.length
+          );
+          if (wordIdx < 0) continue;
+          const timeSec =
+            typeof m.destByteOffset === "number"
+              ? bytesToSeconds(m.destByteOffset, run.sampleRate)
+              : Number(m.timeSec) || 0;
+          run.wordTimeline.push({ timeSec, wordIdx });
+        }
+        run.wordTimeline.sort((a, b) => a.timeSec - b.timeSec);
+      } else if (msg.type === "done") {
+        run.doneReceived = true;
+        if (msg.stopped) {
+          clearDaemonTimers();
+          return;
+        }
+        scheduleEndAfterAudio();
+      } else if (msg.type === "error") {
+        fallbackFromDaemonToBrowser(sessionId);
+      }
+    };
+
+    run.onPcm = (frame) => {
+      if (sessionId !== playSessionId || ttsState !== "playing" || activeDaemonReqId !== reqId) {
+        return;
+      }
+      const samples = frame.samples;
+      if (!samples || !samples.length) return;
+      const sr = run.sampleRate || 22050;
+      const audioBuffer = audioCtx.createBuffer(1, samples.length, sr);
+      const ch = audioBuffer.getChannelData(0);
+      for (let i = 0; i < samples.length; i++) {
+        ch[i] = samples[i] / 32768;
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = audioBuffer;
+      src.connect(audioCtx.destination);
+
+      const now = audioCtx.currentTime;
+      let playAt;
+      if (run.startAudioTime === null) {
+        run.startAudioTime = now + 0.03;
+        run.nextPlayTime = run.startAudioTime;
+        playAt = run.startAudioTime;
+      } else if (now > run.nextPlayTime) {
+        playAt = now + 0.01;
+        run.driftSec += playAt - run.nextPlayTime;
+      } else {
+        playAt = run.nextPlayTime;
+      }
+
+      daemonScheduledSources.push(src);
+      run.lastSource = src;
+      src.start(playAt);
+      run.nextPlayTime = playAt + audioBuffer.duration;
+    };
+
+    run.onClose = () => {
+      if (sessionId === playSessionId && ttsState === "playing" && activeDaemonReqId === reqId && !run.doneReceived) {
+        fallbackFromDaemonToBrowser(sessionId);
+      }
+    };
+
+    startHighlightSyncLoop();
+
+    ensureDaemonWebSocket()
+      .then((ws) => {
+        if (sessionId !== playSessionId || ttsState !== "playing" || activeDaemonReqId !== reqId) {
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            type: "speak",
+            id: reqId,
+            text: chunkText,
+            rate: ttsPrefs.rate || 1.15,
+            pitch: 100,
+            volume: 100,
+            waitfactor: 1,
+          })
+        );
+      })
+      .catch(() => {
+        if (sessionId === playSessionId && ttsState === "playing" && activeDaemonReqId === reqId) {
+          fallbackFromDaemonToBrowser(sessionId);
+        }
+      });
+  }
+
   function speakCurrentChunk(sessionId) {
-    if (!hasSpeech || sessionId !== playSessionId || ttsState !== "playing") {
+    if (!hasTts || sessionId !== playSessionId || ttsState !== "playing") {
       return;
     }
 
@@ -1190,6 +1812,7 @@
       } else {
         playSessionId++;
         stopWordTimer();
+        cancelDaemonPlayback(true);
         unwrapParagraphWords(wrappedEl);
         ttsState = "idle";
         currentChunkIdx = 0;
@@ -1200,8 +1823,21 @@
     }
 
     stopWordTimer();
+    cancelDaemonPlayback(false);
     clearWordClasses();
     const chunk = currentChunks[currentChunkIdx];
+
+    if (selectedVoice && selectedVoice.__rtDaemon) {
+      speakChunkViaDaemon(sessionId, chunk);
+      return;
+    }
+
+    if (!hasSpeech) {
+      pauseTts();
+      showToast("⚠️ Browser ini tidak mendukung Web Speech TTS");
+      return;
+    }
+
     const chunkText = chunk.text;
     const words = chunk.words;
     const totalWeight = chunk.totalWeight;
@@ -1339,7 +1975,7 @@
   }
 
   function startFromBlock(idx, startChunk) {
-    if (!hasSpeech) {
+    if (!hasTts) {
       showToast("⚠️ Browser ini tidak mendukung Web Speech TTS");
       return;
     }
@@ -1359,9 +1995,12 @@
 
     playSessionId++;
     const sessionId = playSessionId;
-    try {
-      synth.cancel();
-    } catch (_) {}
+    cancelDaemonPlayback(true);
+    if (hasSpeech) {
+      try {
+        synth.cancel();
+      } catch (_) {}
+    }
 
     currentBlockIdx = targetIdx;
     currentChunks = chunks;
@@ -1378,12 +2017,15 @@
   }
 
   function pauseTts() {
-    if (!hasSpeech) return;
+    if (!hasTts) return;
     playSessionId++;
     stopWordTimer();
-    try {
-      synth.cancel();
-    } catch (_) {}
+    cancelDaemonPlayback(true);
+    if (hasSpeech) {
+      try {
+        synth.cancel();
+      } catch (_) {}
+    }
     unwrapParagraphWords(wrappedEl);
     if (ttsState === "playing") {
       ttsState = "paused";
@@ -1392,12 +2034,15 @@
   }
 
   function stopTts(customStatus) {
-    if (!hasSpeech) return;
+    if (!hasTts) return;
     playSessionId++;
     stopWordTimer();
-    try {
-      synth.cancel();
-    } catch (_) {}
+    cancelDaemonPlayback(true);
+    if (hasSpeech) {
+      try {
+        synth.cancel();
+      } catch (_) {}
+    }
     unwrapParagraphWords(wrappedEl);
     ttsState = "idle";
     currentChunkIdx = 0;
@@ -1406,7 +2051,7 @@
   }
 
   function togglePlayPause() {
-    if (!hasSpeech) {
+    if (!hasTts) {
       showToast("⚠️ Browser ini tidak mendukung Web Speech TTS");
       return;
     }
@@ -1466,7 +2111,7 @@
   }
 
   function showPlayer() {
-    if (!hasSpeech) {
+    if (!hasTts) {
       showToast("⚠️ Browser ini tidak mendukung Web Speech TTS");
       return;
     }
@@ -1475,6 +2120,9 @@
     playerEl.classList.add("show");
     if (ttsDockBtn) ttsDockBtn.classList.add("active");
     refreshVoices();
+    if (!daemonVoice && !hasNativeDamayanti(availableVoices)) {
+      probeDaemonHealth(false);
+    }
     updatePlayerUI();
   }
 
@@ -1491,7 +2139,7 @@
   }
 
   function buildPlayer() {
-    if (playerEl || !hasSpeech) return;
+    if (playerEl || !hasTts) return;
     playerEl = document.createElement("div");
     playerEl.className = "rt-player";
     playerEl.setAttribute("role", "region");
@@ -1597,7 +2245,10 @@
     voiceSelect.title = "Pilih suara TTS";
     voiceSelect.setAttribute("aria-label", "Pilih suara TTS");
     voiceSelect.addEventListener("change", () => {
-      const chosen = availableVoices.find((v) => v.name === voiceSelect.value);
+      const chosen =
+        daemonVoice && voiceSelect.value === daemonVoice.name
+          ? daemonVoice
+          : availableVoices.find((v) => v.name === voiceSelect.value);
       if (chosen) {
         selectedVoice = chosen;
         ttsPrefs.voiceName = chosen.name;
@@ -1644,7 +2295,7 @@
     const dock = document.createElement("div");
     dock.className = "rt-dock";
 
-    if (hasSpeech) {
+    if (hasTts) {
       ttsDockBtn = document.createElement("button");
       ttsDockBtn.type = "button";
       ttsDockBtn.id = "rtTtsBtn";
@@ -1768,7 +2419,7 @@
     primaryBtn.addEventListener("click", () => jumpToEntry(primary));
     actions.appendChild(primaryBtn);
 
-    if (hasSpeech) {
+    if (hasTts) {
       const playResumeBtn = document.createElement("button");
       playResumeBtn.type = "button";
       playResumeBtn.className = "rt-btn-secondary";
@@ -1865,7 +2516,7 @@
         e.preventDefault();
         const block = findBlockFromSelection() || findViewportBlock();
         recordPin(block, "manual", true, false);
-      } else if (e.code === "Space" && hasSpeech) {
+      } else if (e.code === "Space" && hasTts) {
         e.preventDefault();
         if (!isPlayerOpen()) {
           showPlayer();
@@ -1891,7 +2542,7 @@
     ) {
       return;
     }
-    if (!hasSpeech) return;
+    if (!hasTts) return;
 
     const code = e.code;
     const key = e.key;
@@ -1949,6 +2600,51 @@
       }
     }
 
+    if (hasDaemonCapability && !hasNativeDamayanti(availableVoices)) {
+      probeDaemonHealth(false);
+      if (!availableVoices.length) {
+        setTimeout(() => {
+          refreshVoices();
+          if (!daemonVoice && !hasNativeDamayanti(availableVoices)) {
+            probeDaemonHealth(false);
+          }
+        }, 350);
+      }
+    }
+
+    if (typeof window !== "undefined" && window.__RT_ENABLE_TEST_API__ === true) {
+      window.__RT_TEST_API__ = {
+        bytesToSeconds,
+        parsePcmFrame,
+        findWordIndexForCharOffset,
+        resolveActiveWordFromTimeline,
+        pickPreferredVoice,
+        hasNativeDamayanti,
+        probeDaemonHealth,
+        refreshVoices,
+        showPlayer,
+        startFromBlock,
+        pauseTts,
+        stopTts,
+        togglePlayPause,
+        stepParagraph,
+        changeRateStep,
+        getState: () => ({
+          ttsState,
+          currentBlockIdx,
+          currentChunkIdx,
+          selectedVoice,
+          daemonVoice,
+          availableVoices,
+          rate: ttsPrefs.rate,
+          activeDaemonReqId,
+          activeWordText: activeWordSpan ? activeWordSpan.textContent : null,
+          chunkWordCount: activeChunkSpans.length,
+          scheduledSourceCount: daemonScheduledSources.length,
+        }),
+      };
+    }
+
     document.addEventListener("mouseup", () => handleSelectionCheck(80));
     document.addEventListener("selectionchange", () =>
       handleSelectionCheck(SELECTION_DEBOUNCE_MS)
@@ -1958,26 +2654,33 @@
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") recordScroll();
     });
+    function shutdownAllTts() {
+      playSessionId++;
+      stopWordTimer();
+      const hadDaemonReq = activeDaemonReqId > 0;
+      cancelDaemonPlayback(true);
+      if (
+        hadDaemonReq &&
+        typeof navigator !== "undefined" &&
+        typeof navigator.sendBeacon === "function"
+      ) {
+        try {
+          navigator.sendBeacon(getDaemonBaseUrl() + "/stop");
+        } catch (_) {}
+      }
+      unwrapParagraphWords(wrappedEl);
+      if (hasSpeech) {
+        try {
+          synth.cancel();
+        } catch (_) {}
+      }
+    }
     window.addEventListener("pagehide", () => {
       recordScroll();
-      if (hasSpeech) {
-        playSessionId++;
-        stopWordTimer();
-        unwrapParagraphWords(wrappedEl);
-        try {
-          synth.cancel();
-        } catch (_) {}
-      }
+      if (hasTts) shutdownAllTts();
     });
     window.addEventListener("beforeunload", () => {
-      if (hasSpeech) {
-        playSessionId++;
-        stopWordTimer();
-        unwrapParagraphWords(wrappedEl);
-        try {
-          synth.cancel();
-        } catch (_) {}
-      }
+      if (hasTts) shutdownAllTts();
     });
   }
 

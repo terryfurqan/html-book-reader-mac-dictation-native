@@ -58,9 +58,12 @@ Define them on `:root` (default sepia) and override under `[data-theme="light"]`
    - Instead, pause increments `playSessionId`, calls `synth.cancel()`, unwraps spans, and saves `(currentBlockIdx, currentChunkIdx)`. Resume re-wraps and speaks from that exact chunk.
 4. **Why chunking at `MAX_CHUNK_LEN = 220`**:
    - Prevents Chromium's ~15-second `speechSynthesis` stall bug on long paragraphs.
-5. **Default speed & voice priority**:
+5. **Default speed & voice priority (cross-OS)**:
    - Default `rate = 1.15`.
-   - Voice priority: saved `voiceName` → `Damayanti (Enhanced)` → `Damayanti` → any `id` voice → system default.
+   - Voice priority: saved `voiceName` → native `Damayanti (Enhanced)` → native `Damayanti` → local streaming daemon `Damayanti (Lokal)` (`http://127.0.0.1:59125`, override via `window.RT_DAMAYANTI_DAEMON_URL`) → any `id` voice → system default.
+   - **Zero-daemon on macOS**: `probeDaemonHealth()` MUST NOT call `fetch('/health')` when native `Damayanti` is already present in `speechSynthesis.getVoices()` (unless `window.RT_FORCE_DAMAYANTI_DAEMON` is set).
+   - Daemon streaming uses `WebSocket` (`/ws`) + `Web Audio API` (`AudioContext`) with 12-byte LE header (`[reqId, chunkByteStart, pcmLen]`) + Int16LE 22050 Hz mono PCM, syncing `.rt-w-active` against `destByteOffset / (sampleRate * 2)` mapped via UTF-16 `charIndex`/`charLength`.
+   - Optional test hooks are exposed **only** when `window.__RT_ENABLE_TEST_API__ === true` (zero global pollution in normal browsing).
 6. **Single-key TTS hotkeys & shared `RATE_PRESETS`**:
    - Presets `[0.8, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75]` live in one shared constant `RATE_PRESETS` used by both the `rateSelect` dropdown and the speed hotkeys (`changeRateStep`).
    - Modifier-free hotkeys (`A` = prev paragraph, `S` = play/pause, `D` = stop, `F` = next paragraph, `+`/`=`/`NumpadAdd` = faster, `-`/`_`/`NumpadSubtract` = slower) must ignore events when `Meta`, `Ctrl`, or `Alt` is held, or when focus/`e.target` is inside `<input>`, `<textarea>`, `<select>`, or `contenteditable`. `A`/`S`/`F` open the player if closed and skip `e.repeat`; speed changes save to `localStorage`, update `rateSelect`, show a toast, and restart from `(currentBlockIdx, currentChunkIdx)` when currently playing.
@@ -71,6 +74,19 @@ Define them on `:root` (default sepia) and override under `[data-theme="light"]`
 node --check reader_tracker.js
 ```
 
-## 6. Reusable Prompt Template for New Books
+## 6. Bilingual 1:1 Mode (`reader_tracker_bilingual.js`)
+
+For parallel **Indonesia | English** readers (see `bilingual_template.html`):
+
+- **HTML Contract**:
+  - Set `data-view="compare"` (supports `id` | `compare` | `en`) on `<html>` and define `--accent-en` / `--accent-en-soft` CSS variables alongside the standard theme tokens.
+  - Wrap each aligned pair in `<div class="bi-row" data-pair="CH-N">` containing `<div class="bi-col bi-id" lang="id">` (left) and `<div class="bi-col bi-en" lang="en">` (right).
+  - Dispatch `new CustomEvent("bilingual:viewchange", { detail: { view } })` whenever the topbar view toggle changes so `reader_tracker_bilingual.js` can stop a hidden language channel cleanly.
+  - Load `<script src="reader_tracker_bilingual.js" defer></script>` right before `</body>` (do **not** load both `reader_tracker.js` and `reader_tracker_bilingual.js` on the same page).
+- **Storage keys**: `smw_bilingual_progress_v1::<filename>` and `smw_bilingual_tts_prefs_v1` (`{ voiceId, voiceEn, rateId, rateEn, continuous }`).
+- **Mutual Exclusion**: `startFromBlock(lang, idx, startChunk)` always increments `playSessionId`, cancels `synth.cancel()`, unwraps previous `<span class="rt-w">`, and clears active classes before switching channels so ID and EN TTS can **never** play simultaneously.
+- **Token-Saving Workflow (EPUB Copy-Paste)**: When generating bilingual HTML from an EPUB source, **never rewrite the English text via LLM**. Extract the original English XHTML verbatim with Python (`zipfile` + `xml.etree.ElementTree` / `bs4`) and pair it 1:1 with the translated `.bi-id` paragraphs.
+
+## 7. Reusable Prompt Template for New Books
 
 > Build a long-scroll HTML book reader using `reader_template.html` and `reader_tracker.js` from `html-book-reader-mac-dictation-native`. Keep the required DOM contract (`article.chapter[data-chapter]`, `.ch-title`, `a.fn-ref` for footnotes) and CSS variables (`sepia`/`light`/`dark`), then append `<script src="reader_tracker.js" defer></script>` right before `</body>`. Verify with `node --check reader_tracker.js`.

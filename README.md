@@ -14,6 +14,8 @@ Zero-dependency, **0 MB audio** drop-in script (`reader_tracker.js`) for long-sc
 | --- | --- |
 | `reader_tracker.js` | Core drop-in script (tracker + Mini TTS Player + running highlight). |
 | `reader_template.html` | Minimal standalone **1-chapter example** demonstrating the exact HTML/CSS contract. |
+| `reader_tracker_bilingual.js` | Bilingual 1:1 TTS drop-in script (**ID | EN** separate voices, rates, per-paragraph play buttons, strict mutual exclusion). |
+| `bilingual_template.html` | Minimal standalone **bilingual 1:1 template** with `Indonesia` / `Bandingkan (ID | EN)` / `English` view toggle. |
 | `AGENTS.md` | Architecture notes, DOM contract, gotchas, and reusable prompt for LLMs/coding agents. |
 
 ## Quick Start
@@ -43,11 +45,34 @@ Zero-dependency, **0 MB audio** drop-in script (`reader_tracker.js`) for long-sc
 - **Hover paragraph `▶`** — Start TTS from that exact paragraph.
 - **Floating dock (bottom-right)**: `🔊` (TTS Player), `↩` (Jump to last marker), `📌` (Manual pin), `↑` (Top).
 
+## Cross-OS Support (macOS, Windows, Linux)
+
+`reader_tracker.js` works across operating systems with automatic voice selection and zero audio files written to disk:
+
+1. **macOS (native, zero-daemon):** If `speechSynthesis.getVoices()` provides `Damayanti (Enhanced)` or `Damayanti`, `reader_tracker.js` uses native Web Speech API directly and **never** contacts the local daemon.
+2. **Windows & Linux (local Damayanti streaming daemon):** If native `Damayanti` is unavailable, `reader_tracker.js` silently probes `http://127.0.0.1:59125/health` (override via `window.RT_DAMAYANTI_DAEMON_URL`). When [`damayanti-tts-linux`](https://github.com/terryfurqan/damayanti-tts-linux) daemon is running (native Python 64-bit on Windows, or Wine on Linux), PCM 22050 Hz 16-bit mono audio streams over WebSocket into **Web Audio API** (`AudioContext`) and `.rt-w-chunk` / `.rt-w-active` highlights sync strictly to Vocalizer `VE_MRK_WORD` timestamps (`cntDestPos` → `AudioContext.currentTime`).
+3. **Graceful fallback:** If neither native `Damayanti` nor the local daemon is available, playback falls back cleanly to whichever Web Speech API voice the browser provides (no errors or freezes).
+
+Override daemon URL before loading `reader_tracker.js` if using a custom port:
+
+```html
+<script>window.RT_DAMAYANTI_DAEMON_URL = "http://127.0.0.1:59125";</script>
+<script src="reader_tracker.js" defer></script>
+```
+
 ## Check Installed Indonesian Voices on macOS
 
 ```bash
 say -v '?' | grep -i -E 'damayanti|id_ID|indones'
 ```
+
+## Bilingual 1:1 Mode (`ID | EN`)
+
+For side-by-side translation readers, load `reader_tracker_bilingual.js` instead of `reader_tracker.js` (see `bilingual_template.html` for the exact DOM contract):
+
+- **View Toggle**: Switch between `🇮🇩 Indonesia`, `⚖️ Bandingkan (ID | EN)` (Indonesia left, original English right), and `🇬🇧 English` via `data-view="id|compare|en"` on `<html>`.
+- **Dual-Channel Mutually Exclusive TTS**: Each language has its own per-paragraph `▶` button, dock button (`🇮🇩 TTS ID` / `🇬🇧 TTS EN`), voice picker (ID prioritizes `Damayanti (Enhanced)`, EN prioritizes `Samantha`/`Daniel`/`Alex`/Enhanced), and speed (`rateId` / `rateEn`). Starting one language automatically cancels and cleans up the other—both never overlap.
+- **Bilingual Hotkeys**: `1` (Play/Pause ID), `2` (Play/Pause EN), `S` (Play/Pause active channel), `D` (Stop), `A`/`F` (Prev/Next paragraph in active channel).
 
 ## License
 
